@@ -56,6 +56,7 @@ use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlob
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
 };
+use smithay::wayland::drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState};
 use smithay::wayland::presentation::Refresh;
 use smithay_drm_extras::drm_scanner::{DrmScanEvent, DrmScanner};
 use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
@@ -869,6 +870,21 @@ impl Tty {
                     &default_feedback,
                 );
             assert!(self.dmabuf_global.replace(dmabuf_global).is_none());
+
+            // Set up explicit sync (wp_linux_drm_syncobj). Required for NVIDIA, which does not
+            // provide working implicit sync fences on dmabufs, so clients block on syncobj release
+            // timeline points that we would otherwise never wait on or signal properly.
+            if niri.drm_syncobj_state.is_none() {
+                let import_device = drm.device_fd().clone();
+                if supports_syncobj_eventfd(&import_device) {
+                    let syncobj_state =
+                        DrmSyncobjState::new::<State>(&niri.display_handle, import_device);
+                    niri.drm_syncobj_state = Some(syncobj_state);
+                    debug!("initialized explicit sync (wp_linux_drm_syncobj)");
+                } else {
+                    debug!("primary device does not support syncobj eventfd; explicit sync off");
+                }
+            }
 
             // Update the dmabuf feedbacks for all surfaces.
             for (node, device) in self.devices.iter_mut() {

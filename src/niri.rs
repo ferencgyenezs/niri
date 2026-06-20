@@ -75,10 +75,11 @@ use smithay::utils::{
 use smithay::wayland::background_effect::BackgroundEffectState;
 use smithay::wayland::compositor::{
     with_states, with_surface_tree_downward, CompositorClientState, CompositorHandler,
-    CompositorState, HookId, SurfaceData, TraversalAction,
+    CompositorState, HookId, SurfaceAttributes, SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::DmabufState;
+use smithay::wayland::drm_syncobj::DrmSyncobjState;
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::idle_notify::IdleNotifierState;
@@ -192,6 +193,22 @@ const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
 // should be ~1.995 seconds.
 const FRAME_CALLBACK_THROTTLE: Option<Duration> = Some(Duration::from_millis(995));
 
+// Fallback timer intervals. Normally we poll slowly (FRAME_CALLBACK_FALLBACK_SLOW) as a safety net
+// for surfaces that don't receive callbacks via the normal redraw path. However, some clients
+// drive their render loop off `wl_surface.frame` and block before committing any damage (notably
+// the JetBrains JBR Java2D Vulkan pipeline on NVIDIA): they never wake the compositor, so the
+// redraw path never runs and they would only get a callback once a second. While a window is in
+// that state we poll at roughly the display refresh rate (see `fast_frame_callback_interval`) so it
+// can keep rendering, dropping back to the slow rate once it stops requesting callbacks.
+const FRAME_CALLBACK_FALLBACK_SLOW: Duration = Duration::from_secs(1);
+// Fallback fast interval used only when no output refresh rate is known; normally the actual
+// per-output refresh interval is used instead, see `fast_frame_callback_interval`.
+const FRAME_CALLBACK_FALLBACK_FAST: Duration = Duration::from_millis(4);
+// How long fast polling stays engaged after we last saw the focused window starving (or after a
+// focus change). Must comfortably exceed the focused window's worst-case frame render time so that
+// the brief empty-callback-queue window while it renders doesn't drop us back to the slow rate.
+const FRAME_CALLBACK_FAST_GRACE: Duration = Duration::from_millis(500);
+
 pub struct Niri {
     pub config: Rc<RefCell<Config>>,
 
@@ -288,6 +305,11 @@ pub struct Niri {
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub dmabuf_state: DmabufState,
+    /// Explicit sync (`wp_linux_drm_syncobj_v1`) state.
+    ///
+    /// `Some` only when the primary device supports syncobj eventfd. Required for NVIDIA, which
+    /// does not provide working implicit sync fences on dmabufs. Set up by the TTY backend.
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
     pub seat_state: SeatState<State>,
     pub tablet_state: TabletManagerState,
@@ -358,6 +380,15 @@ pub struct Niri {
     pub pointer_contents: PointContents,
     pub pointer_visibility: PointerVisibility,
     pub pointer_inactivity_timer: Option<RegistrationToken>,
+    /// Recurring timer that delivers frame callbacks to surfaces that aren't driven by the normal
+    /// redraw path. Re-armed to fire immediately on focus change so the newly focused window starts
+    /// rendering without waiting for the next slow poll.
+    pub frame_callback_fallback_timer: Option<RegistrationToken>,
+    /// Monotonic deadline until which the fallback timer polls at the fast rate. Set whenever the
+    /// focused window is observed starving for frame callbacks (and on focus change), it provides
+    /// hysteresis so a window whose frame takes longer than one fast tick (leaving its callback
+    /// queue momentarily empty) doesn't flap back to the slow rate mid-render.
+    pub frame_callback_fast_until: Option<Duration>,
     /// Whether the pointer inactivity timer got reset this event loop iteration.
     ///
     /// Used for limiting the reset to once per iteration, so that it's not spammed with high
@@ -1311,6 +1342,14 @@ impl State {
                         }
                     }
                 }
+
+                // The newly focused window may drive its rendering off frame callbacks and block
+                // before committing any damage (so the redraw path never wakes for it). Engage fast
+                // fallback polling right away instead of waiting out the current slow interval.
+                self.niri.frame_callback_fast_until =
+                    Some(get_monotonic_time() + FRAME_CALLBACK_FAST_GRACE);
+                self.niri
+                    .rearm_frame_callback_fallback_timer(Duration::ZERO);
             }
 
             if let Some(grab) = self.niri.popup_grab.as_mut() {
@@ -2433,12 +2472,11 @@ impl Niri {
         #[cfg(feature = "dbus")]
         let a11y = A11y::new(event_loop.clone());
 
-        event_loop
+        let frame_callback_fallback_timer = event_loop
             .insert_source(
-                Timer::from_duration(Duration::from_secs(1)),
+                Timer::from_duration(FRAME_CALLBACK_FALLBACK_SLOW),
                 |_, _, state| {
-                    state.niri.send_frame_callbacks_on_fallback_timer();
-                    TimeoutAction::ToDuration(Duration::from_secs(1))
+                    TimeoutAction::ToDuration(state.niri.send_frame_callbacks_on_fallback_timer())
                 },
             )
             .unwrap();
@@ -2548,6 +2586,7 @@ impl Niri {
             shm_state,
             output_manager_state,
             dmabuf_state,
+            drm_syncobj_state: None,
             fractional_scale_manager_state,
             seat_state,
             tablet_state,
@@ -2588,6 +2627,8 @@ impl Niri {
             pointer_contents: PointContents::default(),
             pointer_visibility: PointerVisibility::Visible,
             pointer_inactivity_timer: None,
+            frame_callback_fallback_timer: Some(frame_callback_fallback_timer),
+            frame_callback_fast_until: None,
             pointer_inactivity_timer_got_reset: false,
             notified_activity_this_iteration: false,
             pointer_inside_hot_corner: false,
@@ -5115,7 +5156,12 @@ impl Niri {
         }
     }
 
-    pub fn send_frame_callbacks_on_fallback_timer(&mut self) {
+    /// Sends frame callbacks from the fallback timer and returns the delay until the next tick.
+    ///
+    /// While any window keeps requesting frame callbacks it is being driven purely by this timer
+    /// (not the normal redraw path), so we poll at the fast rate; with hysteresis, see
+    /// [`FRAME_CALLBACK_FAST_GRACE`], so a slow frame doesn't flap us back to the slow rate.
+    pub fn send_frame_callbacks_on_fallback_timer(&mut self) -> Duration {
         let _span = tracy_client::span!("Niri::send_frame_callbacks_on_fallback_timer");
 
         // Make up a bogus output; we don't care about it here anyway, just the throttling timer.
@@ -5133,12 +5179,32 @@ impl Niri {
 
         let frame_callback_time = get_monotonic_time();
 
+        // Whether any window still has frame callbacks queued that we serviced here. We feed *all*
+        // windows (not just the focused/visible one): on NVIDIA the occluded JBR Vulkan instance
+        // must keep receiving callbacks too, otherwise its blocked render thread stalls the visible
+        // instance. A zero throttle makes every tick "overdue" so each window gets a callback.
+        let any_starving = Cell::new(false);
+
         self.layout.with_windows_mut(|mapped, _| {
             mapped.send_frame(
                 output,
                 frame_callback_time,
-                FRAME_CALLBACK_THROTTLE,
-                |_, _| None,
+                Some(Duration::ZERO),
+                |_, states| {
+                    if !states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .frame_callbacks
+                        .is_empty()
+                    {
+                        any_starving.set(true);
+                    }
+                    // Return None: rely on the zero-throttle `frame_overdue` path to deliver to
+                    // every window regardless of the primary-scanout check (which misses the
+                    // stalling window here).
+                    None
+                },
             );
         });
 
@@ -5182,6 +5248,53 @@ impl Niri {
                 |_, _| None,
             );
         }
+
+        // Keep (or extend) fast polling while any window is actively starving.
+        if any_starving.get() {
+            self.frame_callback_fast_until = Some(frame_callback_time + FRAME_CALLBACK_FAST_GRACE);
+        }
+
+        let fast = self
+            .frame_callback_fast_until
+            .is_some_and(|until| frame_callback_time < until);
+        if fast {
+            self.fast_frame_callback_interval()
+        } else {
+            self.frame_callback_fast_until = None;
+            FRAME_CALLBACK_FALLBACK_SLOW
+        }
+    }
+
+    /// The interval used while fast-polling the frame-callback fallback timer.
+    ///
+    /// We feed callbacks at roughly the display refresh rate so the client renders no faster than
+    /// the screen can show, instead of the legacy fixed ~250 Hz. Uses the fastest output's refresh
+    /// interval (so a high-refresh monitor isn't under-served), falling back to
+    /// [`FRAME_CALLBACK_FALLBACK_FAST`] when no mode/refresh is known.
+    fn fast_frame_callback_interval(&self) -> Duration {
+        self.output_state
+            .values()
+            .filter_map(|state| state.frame_clock.refresh_interval())
+            .min()
+            .unwrap_or(FRAME_CALLBACK_FALLBACK_FAST)
+    }
+
+    /// Re-arms the frame-callback fallback timer to fire after `delay`, replacing the pending tick.
+    ///
+    /// Called on focus change with a near-zero delay so the newly focused window gets frame
+    /// callbacks immediately instead of waiting out the current (possibly slow) interval.
+    pub fn rearm_frame_callback_fallback_timer(&mut self, delay: Duration) {
+        if let Some(token) = self.frame_callback_fallback_timer.take() {
+            self.event_loop.remove(token);
+        }
+
+        let token = self
+            .event_loop
+            .insert_source(Timer::from_duration(delay), |_, _, state| {
+                TimeoutAction::ToDuration(state.niri.send_frame_callbacks_on_fallback_timer())
+            })
+            .unwrap();
+        self.frame_callback_fallback_timer = Some(token);
     }
 
     pub fn take_presentation_feedbacks(
